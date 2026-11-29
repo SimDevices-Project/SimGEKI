@@ -24,7 +24,8 @@ uint8_t LineCoding[LINECODING_SIZE] = {0x00, 0xC2, 0x01, 0x00, 0x00, 0x00, 0x08}
 #define CDC_PENDINGBUF_LEN 32
 
 uint8_t ledIO_PutCharBuf[CDC_PUTCHARBUF_LEN];
-uint8_t cardIO_PutCharBuf[CDC_PUTCHARBUF_LEN];
+// Holds one fully escaped four-block FeliCa read response (at most 169 bytes).
+uint8_t cardIO_PutCharBuf[192];
 
 uint8_t ledIO_Rx_PendingBuf[CDC_PENDINGBUF_LEN];
 uint8_t cardIO_Rx_PendingBuf[CDC_PENDINGBUF_LEN];
@@ -43,7 +44,8 @@ CDC_Struct cdc_card_io;
 extern uint8_t key_A[6];
 extern uint8_t key_B[6];
 
-uint8_t cardIO_SendDataReady_Flag = 0;
+static uint8_t cardIO_SendDataReady_Flag;
+static uint8_t cardIO_RequestPending;
 
 xdata void CDC_Init()
 {
@@ -96,7 +98,7 @@ void CDC_IO_USB_Poll(CDC_Struct *IO)
       if (IO->PutCharBuff_First < IO->PutCharBuff_Last) {
         usb_tx_len = IO->PutCharBuff_Last - IO->PutCharBuff_First;
       } else {
-        usb_tx_len = CDC_PUTCHARBUF_LEN - IO->PutCharBuff_First;
+        usb_tx_len = IO->PutCharBuff_Len - IO->PutCharBuff_First;
       }
 
       // 限制单次发送长度
@@ -109,7 +111,7 @@ void CDC_IO_USB_Poll(CDC_Struct *IO)
 
       // The IN completion callback uses the committed queue length to decide on a ZLP.
       if (USBD_ENDPx_DataUp(IO->USB_EndPoint, usb_DataUpBuf, usb_tx_len) == USB_SUCCESS) {
-        IO->PutCharBuff_First = (IO->PutCharBuff_First + usb_tx_len) % CDC_PUTCHARBUF_LEN;
+        IO->PutCharBuff_First = (IO->PutCharBuff_First + usb_tx_len) % IO->PutCharBuff_Len;
         IO->Tx_Full = 0;
       }
     }
@@ -128,7 +130,7 @@ void CDC_IO_PutChar(CDC_Struct *IO, uint8_t tdata)
 
   // Add new data to LED IO PutCharBuf
   IO->PutCharBuff[IO->PutCharBuff_Last++] = tdata;
-  if (IO->PutCharBuff_Last >= CDC_PUTCHARBUF_LEN) {
+  if (IO->PutCharBuff_Last >= IO->PutCharBuff_Len) {
     // Rotate the tail to the beginning of the buffer
     IO->PutCharBuff_Last = 0;
   }
@@ -288,7 +290,7 @@ const uint8_t CARD_READER_EXTRA_INFO_LOWRATE[10] = "15084\xFF\x10\x00\x12";
 // 通知 Card IO 数据已准备好
 void CDC_CARD_IO_SendDataReady()
 {
-  if (PN532_UART_DIRECT == 0) {
+  if (PN532_UART_DIRECT == 0 && cardIO_RequestPending) {
     cardIO_SendDataReady_Flag = 1;
   }
 }
@@ -301,6 +303,7 @@ void CDC_CARD_IO_SendData()
   uint8_t checksum, i;
 
   cardIO_SendDataReady_Flag = 0;
+  cardIO_RequestPending = 0;
 
   res->frame_len = 6 + res->payload_len;
   checksum       = 0;
@@ -320,6 +323,23 @@ void CDC_CARD_IO_SendData()
   }
 }
 
+static uint8_t CDC_CardPayloadValid(const AIME_Request *req)
+{
+  switch (req->cmd) {
+    case CMD_MIFARE_KEY_SET_A:
+    case CMD_MIFARE_KEY_SET_B:
+      return req->payload_len >= sizeof(req->key);
+    case CMD_MIFARE_READ:
+    case CMD_MIFARE_AUTHORIZE_A:
+    case CMD_MIFARE_AUTHORIZE_B:
+      return req->payload_len >= sizeof(req->uid) + 1;
+    case CMD_FELICA_THROUGH:
+      return req->payload_len >= 10 && req->encap_len == req->payload_len - 8;
+    default:
+      return 1;
+  }
+}
+
 // Card IO 处理函数
 void CDC_CARD_IO_Handler()
 {
@@ -336,6 +356,11 @@ void CDC_CARD_IO_Handler()
   res->frame_len   = 6;
   res->status      = STATUS_OK;
   res->payload_len = 0;
+  if (!CDC_CardPayloadValid(req)) {
+    res->status = STATUS_INVALID_DATA;
+    CDC_CARD_IO_SendDataReady();
+    return;
+  }
 
   switch (req->cmd) {
     /**
@@ -376,8 +401,8 @@ void CDC_CARD_IO_Handler()
     // 获取设备信息
     case CMD_EXT_BOARD_INFO:
 #if CARD_READER_RATE == CARD_READER_RATE_HI
-      memcpy(res->info_payload, CARD_READER_VERSION_HIRATE, sizeof(CARD_READER_VERSION_HIRATE) - 1);
-      res->payload_len = sizeof(CARD_READER_VERSION_HIRATE) - 1;
+      memcpy(res->info_payload, CARD_READER_EXTRA_INFO_HIRATE, sizeof(CARD_READER_EXTRA_INFO_HIRATE) - 1);
+      res->payload_len = sizeof(CARD_READER_EXTRA_INFO_HIRATE) - 1;
       res->frame_len   = 6 + res->payload_len;
 #elif CARD_READER_RATE == CARD_READER_RATE_LOW
       memcpy(res->info_payload, CARD_READER_EXTRA_INFO_LOWRATE, sizeof(CARD_READER_EXTRA_INFO_LOWRATE) - 1);
@@ -396,10 +421,14 @@ void CDC_CARD_IO_Handler()
       memcpy(mifare_key_A, req->key, 6);
       CDC_CARD_IO_SendDataReady();
       break;
-    // 设置设备RGB灯
+    // The game sends these reader light commands without reading a reply.
+    case CMD_EXT_BOARD_SET_LED:
     case CMD_EXT_BOARD_SET_LED_RGB:
-      LED_RGB_SetPort(LED_RGB_PORT_UART, req->color_payload[0], req->color_payload[1], req->color_payload[2]);
-      CDC_CARD_IO_SendDataReady();
+    case CMD_EXT_BOARD_SET_LED_RGB_DIRECT:
+      if (req->cmd == CMD_EXT_BOARD_SET_LED_RGB && req->payload_len == sizeof(req->color_payload)) {
+        LED_RGB_SetPort(LED_RGB_PORT_UART, req->color_payload[0], req->color_payload[1], req->color_payload[2]);
+      }
+      cardIO_RequestPending = 0;
       break;
     // 设置为默认模式(Not Sure)
     case CMD_EXT_TO_NORMAL_MODE:
@@ -536,6 +565,7 @@ void CDC_LED_IO_UART_Poll()
 void CDC_CARD_IO_UART_Poll()
 {
   if (PN532_UART_DIRECT != 0) {
+    if (!cdc_card_io.Rx_Pending) return;
     uint8_t dat;
     while (cdc_card_io.Rx_Pending) {
       dat = cdc_card_io.Rx_PendingBuf[cdc_card_io.Rx_CurPos];
@@ -548,78 +578,49 @@ void CDC_CARD_IO_UART_Poll()
     SetEPRxValid(CDC_CARD_IO_EP);
     return;
   }
-  uint8_t cur_byte;
-  static uint8_t checksum  = 0;
-  static uint8_t prev_byte = 0;
-  AIME_Request *req        = (AIME_Request *)cdc_card_io.Req_PacketBuf;
-
-  while (cdc_card_io.Rx_Pending) {
-    cur_byte = cdc_card_io.Rx_PendingBuf[cdc_card_io.Rx_CurPos];
+  static uint8_t cardChecksum, cardEscape, cardInFrame;
+  AIME_Request *req = (AIME_Request *)cdc_card_io.Req_PacketBuf;
+  while (cdc_card_io.Rx_Pending && !cardIO_RequestPending && PN532_CanAcceptRequest()) {
+    uint8_t byte = cdc_card_io.Rx_PendingBuf[cdc_card_io.Rx_CurPos++];
+    if (--cdc_card_io.Rx_Pending == 0) SetEPRxValid(CDC_CARD_IO_EP);
 #if PN532_UART_FORWARD == 1
-    CDC_LED_IO_PutChar(cur_byte);
+    CDC_LED_IO_PutChar(byte);
 #endif
-    if (cur_byte == 0xE0 && prev_byte != 0xD0) {
-      checksum                  = 0x00;
-      cdc_card_io.Req_PacketPos = 0;
-      req->frame_len            = 0xFF;
-
-      prev_byte = cur_byte;
-      cdc_card_io.Rx_Pending--;
-      cdc_card_io.Rx_CurPos++;
-      if (cdc_card_io.Rx_Pending == 0) {
-        SetEPRxValid(CDC_CARD_IO_EP);
-      }
+    if (byte == 0xE0) {
+      cardInFrame = 1;
+      cardEscape = cardChecksum = cdc_card_io.Req_PacketPos = 0;
       continue;
-    } else if (prev_byte == 0xD0) {
-      cur_byte++;
-    } else if (cur_byte == 0xD0) {
-      prev_byte = 0xD0;
-      cdc_card_io.Rx_Pending--;
-      cdc_card_io.Rx_CurPos++;
-      if (cdc_card_io.Rx_Pending == 0) {
-        prev_byte = 0;
-        SetEPRxValid(CDC_CARD_IO_EP);
+    }
+    if (!cardInFrame) continue;
+    if (cardEscape) {
+      cardEscape = 0;
+      if (byte != 0xCF && byte != 0xDF) {
+        cardInFrame = 0;
+        continue;
       }
+      byte++;
+    } else if (byte == 0xD0) {
+      cardEscape = 1;
       continue;
     }
 
-    cdc_card_io.Req_PacketBuf[cdc_card_io.Req_PacketPos] = cur_byte;
+    uint8_t pos = cdc_card_io.Req_PacketPos;
+    if (pos == 0 && (byte < 5 || byte > sizeof(cardIO_PacketBuf))) {
+      cardInFrame = 0;
+      continue;
+    }
+    if (pos && pos == req->frame_len) {
+      cardInFrame = 0;
+      if (cardChecksum == byte && req->payload_len == pos - 5) {
+        cardIO_RequestPending = 1;
+        CDC_CARD_IO_Handler();
+      }
+      continue;
+    }
+    req->buffer[pos] = byte;
     cdc_card_io.Req_PacketPos++;
-
-    if (cdc_card_io.Req_PacketPos > 5 && cdc_card_io.Req_PacketPos - 1 == req->frame_len) {
-      if (checksum == cur_byte) {
-        CDC_CARD_IO_Handler();
-      } else {
-        CDC_CARD_IO_Handler();
-        // checksum error
-      }
-
-      cdc_card_io.Req_PacketPos = 0;
-      checksum                  = 0;
-      prev_byte                 = 0;
-      cdc_card_io.Rx_Pending--;
-      cdc_card_io.Rx_CurPos++;
-      if (cdc_card_io.Rx_Pending == 0) {
-        SetEPRxValid(CDC_CARD_IO_EP);
-      }
-      continue;
-    }
-
-    checksum += cur_byte;
-
-    cdc_card_io.Rx_Pending--;
-    cdc_card_io.Rx_CurPos++;
-
-    prev_byte = cur_byte;
-    if (prev_byte == 0xD0) {
-      prev_byte = 0;
-    }
-    if (cdc_card_io.Rx_Pending == 0) {
-      SetEPRxValid(CDC_CARD_IO_EP);
-    }
+    cardChecksum += byte;
   }
-
-  return;
 }
 
 void CDC_UART_Poll()
@@ -644,7 +645,8 @@ void CDC_Poll()
 // CDC 状态机检查
 void CDC_States()
 {
-  if (cardIO_SendDataReady_Flag) {
+  if (cardIO_SendDataReady_Flag && !cdc_card_io.Tx_Full &&
+      cdc_card_io.PutCharBuff_First == cdc_card_io.PutCharBuff_Last) {
     CDC_CARD_IO_SendData();
   }
 }

@@ -7,6 +7,7 @@
 #if PN532_DIAG_LED
 #include "led.h"
 #endif
+#include <stddef.h>
 #include <string.h>
 #include <stdio.h>
 
@@ -17,6 +18,7 @@ typedef struct {
   uint8_t command_status;
   uint8_t parameter;
   uint8_t failure_timer_id;
+  uint8_t initializing;
   uint8_t init_got_response;
   uint8_t inlisted_tag;
   uint8_t felica_idm[8];
@@ -82,6 +84,11 @@ static void PN532_MarkSuccess(void)
 {
   pn532_state.option_status = PN532_SUCCESS;
   PN532_ClearFailureTimer();
+}
+
+uint8_t PN532_CanAcceptRequest(void)
+{
+  return !pn532_state.initializing && pn532_state.failure_timer_id == 0xFF;
 }
 
 static void res_init_s(uint8_t payload_len, AIME_Request *req, AIME_Response *res)
@@ -150,35 +157,20 @@ void PN532_Polling()
 
 static void PN532_Failed(void)
 {
-  AIME_Request *req  = PN532_GetRequest();
+  pn532_state.failure_timer_id = 0xFF;
   AIME_Response *res = PN532_GetResponse();
 
   if (pn532_state.option_status == PN532_SUCCESS) {
     pn532_state.option_status = PN532_STANDBY;
     return;
-
-  } else if (pn532_state.option_status == PN532_STANDBY) {
-    //
   }
   pn532_state.option_status = PN532_ERROR;
   switch (pn532_state.command_status) {
     case PN532_SAMCONFIG:
-      CDC_CARD_IO_SendDataReady();
-      break;
     case PN532_GET_VERSION:
-      if (!PN532_UART_DIRECT) {
-        PN532_getFirmwareVersion();
-      }
-      CDC_CARD_IO_SendDataReady();
-      break;
     case PN532_SET_PASSIVE_ACTIVATION_RETRIES:
-      if (!PN532_UART_DIRECT) {
-        PN532_setPassiveActivationRetries();
-      }
-      CDC_CARD_IO_SendDataReady();
-      break;
     case PN532_SET_RFFIELD:
-      CDC_CARD_IO_SendDataReady();
+      // Startup probes have no CDC owner. The RF command already replied.
       break;
     case PN532_READ_PASSIVE_TARGET_ID:
       res_init(1);
@@ -207,11 +199,7 @@ static void PN532_Failed(void)
         CDC_CARD_IO_SendDataReady();
         break;
       }
-      res->RW_status[0] = 0;
-      res->RW_status[1] = 0;
-      res->numBlock     = req->numBlock;
-      res_init(0x0D + req->numBlock * 16);
-      CDC_CARD_IO_SendDataReady();
+      PN532_SendErrorResponse(STATUS_CARD_ERROR);
       break;
     case PN532_FELICA_WRITE:
       res_init(0x0C);
@@ -232,13 +220,17 @@ static void PN532_Failed(void)
 /*!
     @brief  Checks if PN532 initialization got no UART response, and if so,
             switches UART to direct passthrough mode (CDC CARD IO).
-            Called 6 seconds after PN532_Init().
+            Called 3 seconds after PN532_Init().
 */
 /**************************************************************************/
 static void PN532_CheckInitPassthrough(void)
 {
+  if (!pn532_state.initializing) return;
+  PN532_ClearFailureTimer();
+  pn532_state.option_status = PN532_STANDBY;
+  pn532_state.initializing = 0;
   if (!pn532_state.init_got_response) {
-    PN532_UART_DIRECT = 2;
+    PN532_UART_EnablePassthrough();
   }
 }
 
@@ -290,13 +282,9 @@ static int16_t readResponse(uint8_t *buf, uint8_t len, uint8_t command)
   for (uint8_t i = 0; i < buf[3]; i++) {
     sum += buf[i + 7];
   }
-  //   uint8_t chksum = sum + buf[8+buf[3]] ;
-  //   /** checksum and postamble */
-  //   if (chksum || 0 != buf[9+buf[3]])
-  //   {
-  //       //Checksum error
-  //       return PN532_INVALID_FRAME;
-  //   }
+  if ((uint8_t)(sum + buf[7 + buf[3]]) != 0 || buf[8 + buf[3]] != 0) {
+    return PN532_INVALID_FRAME;
+  }
   return buf[3];
 }
 /**************************************************************************/
@@ -331,47 +319,34 @@ void PN532_Check()
   if (pn532_state.option_status == PN532_WAITING_FOR_RESPONSE) {
     int16_t status;
 
-    // 处理PN532 UART响应
-    // 安全改进: 所有分支在响应验证失败时都会发送错误响应并清理状态机
-    // 防止UART收到意外/干扰数据时残留数据被误上传到CDC
+    // Startup commands have no host request. Only card operations produce an Aime response.
     switch (pn532_state.command_status) {
       case PN532_SAMCONFIG:
         if (readResponse(buffer, size, PN532_COMMAND_SAMCONFIGURATION) >= 0) {
           PN532_MarkSuccess();
           pn532_state.init_got_response = 1;
-        } else {
-          // 协议帧无效(如干扰数据)，发送错误响应并清理状态
-          PN532_SendErrorResponse(STATUS_INVALID_DATA);
+          pn532_state.initializing = 0;
         }
         break;
       case PN532_GET_VERSION:
-        if (readResponse(buffer, size, PN532_COMMAND_GETFIRMWAREVERSION) >= 0) {
+        if (readResponse(buffer, size, PN532_COMMAND_GETFIRMWAREVERSION) == 4) {
           PN532_MarkSuccess();
           pn532_state.init_got_response = 1;
-        } else {
-          // 协议帧无效，发送错误响应并清理状态
-          PN532_SendErrorResponse(STATUS_INVALID_DATA);
         }
         break;
       case PN532_SET_PASSIVE_ACTIVATION_RETRIES:
         if (readResponse(buffer, size, PN532_COMMAND_RFCONFIGURATION) >= 0) {
           PN532_MarkSuccess();
           pn532_state.init_got_response = 1;
-        } else {
-          // 协议帧无效，发送错误响应并清理状态
-          PN532_SendErrorResponse(STATUS_INVALID_DATA);
         }
         break;
       case PN532_SET_RFFIELD:
         if (readResponse(buffer, size, PN532_COMMAND_RFCONFIGURATION) >= 0) {
           PN532_MarkSuccess();
-        } else {
-          // 协议帧无效，发送错误响应并清理状态
-          PN532_SendErrorResponse(STATUS_INVALID_DATA);
         }
         break;
       case PN532_READ_PASSIVE_TARGET_ID:
-        if (readResponse(buffer, size, PN532_COMMAND_INLISTPASSIVETARGET) >= 0) {
+        if (readResponse(buffer, size, PN532_COMMAND_INLISTPASSIVETARGET) >= 1) {
           PN532_MarkSuccess();
           if (buffer[7] == 0) {
             res_init(1);
@@ -385,7 +360,7 @@ void PN532_Check()
           }
           res_init(0x07);
           res->id_len = buffer[5 + 7];
-          if (buffer[3] < 6 + res->id_len) {
+          if (res->id_len != sizeof(res->mifare_uid) || buffer[3] < 6 + res->id_len) {
             PN532_SendErrorResponse(STATUS_INVALID_DATA);
             break;
           }
@@ -401,7 +376,7 @@ void PN532_Check()
         }
         break;
       case PN532_MIFARE_AUTHENTICATE_BLOCK:
-        if (readResponse(buffer, size, PN532_COMMAND_INDATAEXCHANGE) >= 0) {
+        if (readResponse(buffer, size, PN532_COMMAND_INDATAEXCHANGE) >= 1) {
           if (buffer[7] == 0x00) {
             PN532_MarkSuccess();
             res_init(0);
@@ -416,7 +391,7 @@ void PN532_Check()
         }
         break;
       case PN532_MIFARE_READ_BLOCK:
-        if (readResponse(buffer, size, PN532_COMMAND_INDATAEXCHANGE) >= 0) {
+        if (readResponse(buffer, size, PN532_COMMAND_INDATAEXCHANGE) >= 17) {
           if (buffer[7] == 0x00) {
             PN532_MarkSuccess();
             res_init(0x10);
@@ -432,7 +407,7 @@ void PN532_Check()
         }
         break;
       case PN532_FELICA_POLLING:
-        if (readResponse(buffer, size, PN532_COMMAND_INLISTPASSIVETARGET) >= 0) {
+        if (readResponse(buffer, size, PN532_COMMAND_INLISTPASSIVETARGET) >= 1) {
           if (buffer[7] == 0) {
             PN532_MarkSuccess();
             res_init(1);
@@ -440,14 +415,14 @@ void PN532_Check()
             CDC_CARD_IO_SendDataReady();
             break;
           }
-          if (buffer[7] != 1) {
+          if (buffer[7] != 1 || buffer[3] < 3) {
             // 检测到异常数量的目标，发送错误响应并清理状态
             PN532_SendErrorResponse(STATUS_CARD_ERROR);
             break;
           }
           pn532_state.inlisted_tag = buffer[7 + 1];
           uint8_t responseLength   = buffer[7 + 2];
-          if (responseLength != 18 && responseLength != 20) {
+          if ((responseLength != 18 && responseLength != 20) || buffer[3] < 2 + responseLength) {
             // 响应长度异常，发送错误响应并清理状态
             PN532_SendErrorResponse(STATUS_INVALID_DATA);
             break;
@@ -481,7 +456,7 @@ void PN532_Check()
         break;
       case PN532_FELICA_READ:
         status = readResponse(buffer, size, PN532_COMMAND_INDATAEXCHANGE);
-        if (status >= 0) {
+        if (status >= 13) {
           if ((buffer[7] & 0x3F) != 0) {
             // FeliCa状态码指示错误，发送错误响应并清理状态
             PN532_SendErrorResponse(STATUS_CARD_ERROR);
@@ -579,6 +554,12 @@ void PN532_felica_through()
       break;
     }
     case FelicaReadWithoutEncryptData: {
+      if (5u + req->payload_len < offsetof(AIME_Request, blockList) ||
+          req->numService != 1 || req->numBlock == 0 || req->numBlock > 4 ||
+          offsetof(AIME_Request, blockList) + req->numBlock * 2 > 5u + req->payload_len) {
+        PN532_SendErrorResponse(STATUS_INVALID_DATA);
+        return;
+      }
 #if PN532_DISABLE_FELICA_CHECK == 0
       uint16_t serviceCodeList = req->serviceCodeList[1] << 8 | req->serviceCodeList[0];
       uint16_t blockList[4];
@@ -646,6 +627,7 @@ void PN532_felica_through()
 /**************************************************************************/
 void PN532_Init()
 {
+  pn532_state.initializing = 1;
   pn532_state.failure_timer_id = 0xFF;
   pn532_state.init_got_response = 0;
   INTR(begin)();

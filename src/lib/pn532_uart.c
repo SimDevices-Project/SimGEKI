@@ -53,8 +53,13 @@ PN532_Interface PN532_UART = {
  */
 void USART1_IRQHandler(void)
 {
-  if (USART_GetITStatus(USART1, USART_IT_RXNE) != RESET) {
-    uint8_t data = USART_ReceiveData(USART1) & 0xFF;
+  uint16_t status = USART1->STATR;
+  uint16_t errors = status & (USART_FLAG_FE | USART_FLAG_NE | USART_FLAG_PE | USART_FLAG_ORE);
+  if (!(status & (USART_FLAG_RXNE | USART_FLAG_IDLE)) && !errors) return;
+  uint8_t data = USART1->DATAR; // Reading STATR then DATAR clears RXNE, IDLE and receive errors.
+  if (errors) {
+    if (PN532_UART_DIRECT == 0) RxDropCurrentFrame = 1;
+  } else if (status & USART_FLAG_RXNE) {
     if (PN532_UART_DIRECT == 1) {
       CDC_CARD_IO_PutChar(data);
     } else {
@@ -70,11 +75,7 @@ void USART1_IRQHandler(void)
       }
     }
   }
-  if (PN532_UART_DIRECT != 1) {
-    if (USART_GetITStatus(USART1, USART_IT_IDLE) != RESET) {
-    (void)USART1->STATR; // 读取 STATR 寄存器以清除空闲中断标志
-    (void)USART1->DATAR; // 读取 DATAR 寄存器以清除空闲中断标志
-    // USART_ClearFlag(USART1, USART_FLAG_IDLE); // 不需要这么清除
+  if (PN532_UART_DIRECT != 1 && (status & USART_FLAG_IDLE)) {
     if ((RxDropCurrentFrame == 0) && (RxIndex[RxWriteIndex] > 0)) {
       if (RxBufferCount < (RX_BUFFER_COUNT - 1)) {
         RxBufferCount++;
@@ -93,52 +94,56 @@ void USART1_IRQHandler(void)
     }
     RxIndex[RxWriteIndex] = 0;
     RxDropCurrentFrame    = 0;
-    // PN532_UART_RxDataCheck();
-    }
   }
 }
 
-uint8_t __GetNextRxBuffer(uint8_t **buf, uint8_t *len)
+void PN532_UART_EnablePassthrough(void)
 {
-  uint8_t next;
-  USART_ITConfig(USART1, USART_IT_RXNE, DISABLE);
-  if (PN532_UART_DIRECT != 1) {
-    USART_ITConfig(USART1, USART_IT_IDLE, DISABLE);
-  }
+  uint32_t state = IRQ_Save();
+  RxReadIndex = RxWriteIndex;
+  RxIndex[RxWriteIndex] = RxBufferCount = RxDropCurrentFrame = 0;
+  PN532_UART_DIRECT = 2;
+  IRQ_Restore(state);
+}
+
+static uint8_t __GetNextRxBuffer(uint8_t *buf, uint8_t *len)
+{
+  uint32_t state = IRQ_Save();
   if (RxBufferCount == 0) {
-    USART_ITConfig(USART1, USART_IT_RXNE, ENABLE);
-    if (PN532_UART_DIRECT != 1) {
-      USART_ITConfig(USART1, USART_IT_IDLE, ENABLE);
-    }
+    IRQ_Restore(state);
     return 0;
   }
 
-  next = RxReadIndex;
-  *buf = RxBuffer[next];
-  *len = RxIndex[next];
+  *len = RxIndex[RxReadIndex];
+  if (PN532_UART_DIRECT == 2) {
+    int space = cdc_card_io.PutCharBuff_First - cdc_card_io.PutCharBuff_Last;
+    if (space <= 0) space += cdc_card_io.PutCharBuff_Len;
+    // Filling the last byte would make CDC_IO_PutChar wait for a host read.
+    if (cdc_card_io.Tx_Full || *len >= space) {
+      IRQ_Restore(state);
+      return 0;
+    }
+  }
+  // The ISR may reuse this slot as soon as it is released.
+  memcpy(buf, RxBuffer[RxReadIndex], *len);
   RxReadIndex++;
   if (RxReadIndex >= RX_BUFFER_COUNT) {
     RxReadIndex = 0;
   }
   RxBufferCount--;
-  USART_ITConfig(USART1, USART_IT_RXNE, ENABLE);
-  if (PN532_UART_DIRECT != 1) {
-    USART_ITConfig(USART1, USART_IT_IDLE, ENABLE);
-  }
+  IRQ_Restore(state);
   return 1;
 }
 
 void PN532_UART_Check(uint8_t *_buffer, uint8_t *_size)
 {
-  uint8_t *buffer;
   uint8_t size;
-  while (__GetNextRxBuffer(&buffer, &size)) {
+  while (__GetNextRxBuffer(_buffer, &size)) {
     if (PN532_UART_DIRECT == 2) {
       for (uint8_t i = 0; i < size; i++) {
-        CDC_CARD_IO_PutChar(buffer[i]);
+        CDC_CARD_IO_PutChar(_buffer[i]);
       }
     } else if (PN532_UART_DIRECT == 0) {
-      memcpy(_buffer, buffer, size);
       *_size = size;
       return;
     }
@@ -165,7 +170,7 @@ void PN532_UART_Init()
   GPIO_InitStructure.GPIO_Mode  = GPIO_Mode_AF_PP;
   GPIO_Init(GPIOA, &GPIO_InitStructure);
   GPIO_InitStructure.GPIO_Pin  = GPIO_Pin_10;
-  GPIO_InitStructure.GPIO_Mode = GPIO_Mode_IN_FLOATING;
+  GPIO_InitStructure.GPIO_Mode = GPIO_Mode_IPU; // UART idles high with no reader attached.
   GPIO_Init(GPIOA, &GPIO_InitStructure);
 
   GPIO_InitStructure.GPIO_Pin   = UARTOE;

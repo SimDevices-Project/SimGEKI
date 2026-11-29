@@ -32,6 +32,7 @@ int main(void)
   Delay_Ms(50);
 
   LoadData();
+  CDC_Init();
   Set_USBConfig();
   USB_Interrupts_Config();
   USB_Init();
@@ -43,7 +44,6 @@ int main(void)
 
   LED_Init();
   HIDIO_Init();
-  CDC_Init();
   PN532_Init();
 
   LED_Animation_PowerOn();

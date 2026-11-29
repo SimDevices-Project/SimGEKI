@@ -160,6 +160,7 @@ enum PN532_cmd{
 void PN532_Init();
 void PN532_Check();
 void PN532_Polling();
+uint8_t PN532_CanAcceptRequest(void);
 
 // Generic PN532 functions
 void PN532_SAMConfig(void);

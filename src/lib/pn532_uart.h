@@ -22,6 +22,7 @@ extern volatile uint8_t PN532_UART_DIRECT;
 #define PN532_UART_FORWARD 0
 
 void PN532_UART_Check(uint8_t *buffer, uint8_t *size);
+void PN532_UART_EnablePassthrough(void);
 
 typedef struct
 {

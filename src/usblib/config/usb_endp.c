@@ -142,7 +142,7 @@ void EP3_OUT_Callback(void)
   cdc_card_io.Rx_Pending = (uint8_t)USB_SIL_Read(EP3_OUT, cdc_card_io.Rx_PendingBuf);
   cdc_card_io.Rx_CurPos  = 0;
 
-  SetEPRxStatus(CDC_CARD_IO_EP, EP_RX_NAK);
+  SetEPRxStatus(CDC_CARD_IO_EP, cdc_card_io.Rx_Pending ? EP_RX_NAK : EP_RX_VALID);
 }
 
 /*********************************************************************
