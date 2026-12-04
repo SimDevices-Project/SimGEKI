@@ -473,21 +473,6 @@ xdata_rodata const uint8_t USBD_HidRepDesc[USBD_SIZE_REPORT_DESC] =
     0x95, 0x10,       //   Report Count (16)
     0x81, 0x00,       //   Input (Data,Array,Abs,No Wrap,Linear,Preferred State,No Null Position)
     0xC0,             // End Collection
-
-    0x05, 0x0C,       // Usage Page (Consumer)
-    0x09, 0x01,       // Usage (Consumer Control)
-    0xA1, 0x01,       // Collection (Application)
-    0x85, 0x32,       //   Report ID (0x32)
-    0x05, 0x0C,       //   Usage Page (Consumer)
-    0x15, 0x00,       //   Logical Minimum (0)
-    0x26, 0xFF, 0x7F, //   Logical Maximum (32767)
-    0x19, 0x00,       //   Usage Minimum (0x00)
-    0x2A, 0xFF, 0x02, //   Usage Maximum (0x2FF)
-    0x75, 0x10,       //   Report Size (16)
-    0x95, 0x01,       //   Report Count (1)
-    0x81, 0x00,       //   Input (Data,Array,Abs,No Wrap,Linear,Preferred State,No Null Position)
-    0xC0,             // End Collection
-    
 };
 
 xdata_rodata const uint8_t USBD_HidCustomDesc[USBD_SIZE_CUSTOM_REPORT_DESC] = {
