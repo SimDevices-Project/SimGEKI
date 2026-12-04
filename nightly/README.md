@@ -1,7 +1,7 @@
 # SimGEKI Nightly Build Firmware Files
 
-Last updated: 2026-11-29 14:31:56 UTC
-Build commit: c2accf47e52480430c3432a377dcd8697ff514d8
+Last updated: 2026-12-04 16:19:05 UTC
+Build commit: 4744f906bc91c84fcf56ec6f764dad219c305305
 Build author: Handle
 
 ## Available Files:
