@@ -119,10 +119,12 @@ uint8_t HIDIO_KBD_Upload()
   return result;
 }
 
+static uint8_t uploadRetryID = 0xFF;
+static void HIDIO_RetryUpload(void);
+
 void HIDIO_Upload()
 {
-  static uint8_t timeoutID = 0xFF;
-  uint8_t usbResult        = 0xFF;
+  uint8_t usbResult = 0xFF;
   switch (GlobalData->DeviceMode) {
     case 1:
       usbResult = HIDIO_SGIO4_Upload();
@@ -153,13 +155,19 @@ void HIDIO_Upload()
     default:
       break;
   }
+  clearTimeout(uploadRetryID);
   if (usbResult != USB_SUCCESS) {
-    clearTimeout(timeoutID);
-    timeoutID = setTimeout(HIDIO_Upload, 1); // 重试上传
+    uploadRetryID = setTimeout(HIDIO_RetryUpload, 1);
   } else {
-    clearTimeout(timeoutID);
-    timeoutID = 0xFF;
+    uploadRetryID = 0xFF;
   }
+}
+
+static void HIDIO_RetryUpload(void)
+{
+  // Timer_Process has already released this slot for other callbacks.
+  uploadRetryID = 0xFF;
+  HIDIO_Upload();
 }
 
 void HIDIO_SGIO4_Heartbeat()
