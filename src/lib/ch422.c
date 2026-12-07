@@ -28,7 +28,6 @@
 uint8_t Colors[CH422_DAT_LEN]          = {0xFF, 0xFF, 0xFF, 0xFF, 0x05};
 const uint8_t Addresses[CH422_DAT_LEN] = {0x72, 0x74, 0x70, 0x76, 0x48};
 
-uint8_t data_len    = CH422_DAT_LEN;
 uint8_t master_sate = 0xFF;
 
 volatile uint8_t data_index = 0;
@@ -85,8 +84,7 @@ static void CH422_ResetBus(void)
 {
   I2C_SoftwareResetCmd(I2C1, ENABLE);
   I2C_SoftwareResetCmd(I2C1, DISABLE);
-  I2C_Cmd(I2C1, DISABLE);
-  I2C_Cmd(I2C1, ENABLE);
+  CH422_Init(); // SWRST also clears the I2C timing registers.
   master_sate   = 0;
   data_index    = 0;
   stall_counter = 0;
@@ -134,12 +132,10 @@ void CH422_Check()
         I2C_GenerateSTOP(I2C1, ENABLE);
         stall_counter = 0;
         data_index++;
-        if (data_index >= data_len) {
+        // Reapply scan mode on each pass in case only the CH422 lost power.
+        if (data_index >= CH422_DAT_LEN) {
           data_index  = 0;
           master_sate = 0xFF;
-          if (data_len == CH422_DAT_LEN) {
-            data_len = CH422_COLORDAT_LEN;
-          }
         } else {
           master_sate = 0;
         }
