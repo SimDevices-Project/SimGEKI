@@ -15,8 +15,20 @@
 #include "sleep.h"
 
 #include "usb_lib.h"
+#include "usb_istr.h"
 
 #include "debug.h"
+
+// USB 回调在中断中执行，唤醒操作交给主循环。
+void RESET_Callback(void)
+{
+  queueMicrotask(Sleep_Alive);
+}
+
+void WKUP_Callback(void)
+{
+  queueMicrotask(Sleep_Alive);
+}
 
 int main(void)
 {

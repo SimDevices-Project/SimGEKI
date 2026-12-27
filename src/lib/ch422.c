@@ -32,6 +32,7 @@ uint8_t master_sate = 0xFF;
 
 volatile uint8_t data_index = 0;
 
+static uint8_t refresh_length;
 static uint16_t stall_counter = 0;
 
 /*********************************************************************
@@ -78,6 +79,7 @@ xdata void IIC_Init(uint32_t bound, uint16_t address)
 xdata void CH422_Init()
 {
   IIC_Init(100000, IIC_OWN_ADDRESS);
+  refresh_length = CH422_DAT_LEN;
 }
 
 static void CH422_ResetBus(void)
@@ -132,10 +134,10 @@ void CH422_Check()
         I2C_GenerateSTOP(I2C1, ENABLE);
         stall_counter = 0;
         data_index++;
-        // Reapply scan mode on each pass in case only the CH422 lost power.
-        if (data_index >= CH422_DAT_LEN) {
-          data_index  = 0;
-          master_sate = 0xFF;
+        if (data_index >= refresh_length) {
+          refresh_length = CH422_COLORDAT_LEN;
+          data_index     = 0;
+          master_sate    = 0xFF;
         } else {
           master_sate = 0;
         }
