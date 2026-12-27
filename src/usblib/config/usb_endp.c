@@ -103,7 +103,7 @@ void EP2_OUT_Callback(void)
   cdc_led_io.Rx_Pending = (uint8_t)USB_SIL_Read(EP2_OUT, cdc_led_io.Rx_PendingBuf);
   cdc_led_io.Rx_CurPos  = 0;
 
-  SetEPRxStatus(CDC_LED_IO_EP, EP_RX_NAK);
+  SetEPRxStatus(CDC_LED_IO_EP, cdc_led_io.Rx_Pending ? EP_RX_NAK : EP_RX_VALID);
 }
 
 /*********************************************************************

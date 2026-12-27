@@ -271,8 +271,8 @@ xdata void Roller_Init()
 
   GPIO_SetBits(GPIOB, GPIO_Pin_12);
 
-  DMA_Cmd(DMA1_Channel5, ENABLE);
   DMA_Cmd(DMA1_Channel4, ENABLE);
+  DMA_Cmd(DMA1_Channel5, ENABLE);
 
   // 禁用ADC和对应DMA通道
 
@@ -282,6 +282,7 @@ xdata void Roller_Init()
   DMA_Cmd(DMA1_Channel1, DISABLE);
 
   rollerMode = ROLLER_MODE_TEST;
+  rollerModeTestCount = ROLLER_MODE_TEST_LIMIT;
 }
 
 xdata void Roller_ADC_Init()
@@ -335,41 +336,31 @@ static uint16_t Roller_FilterValue(void);
 void Roller_Update()
 {
   switch (rollerMode) {
-    case ROLLER_MODE_TEST: { // 测试是否有SPI合法输入数据
-      if (EncoderData.angle_h == 0 && EncoderData.angle_l == 0 && EncoderData.status == 0 && EncoderData.crc == 0) {
-        // 输入不合法
-        rollerModeTestCount++;
-      } else {
-        // 输入合法
-        rollerModeTestCount--;
-      }
-      if (rollerModeTestCount == 0) {
-        // 如果合法次数超过阈值，说明接入了SPI编码器，则切换到SPI模式
-        rollerMode          = ROLLER_MODE_SPI;
-        rollerModeTestCount = 0;
-      } else if (rollerModeTestCount > 2 * ROLLER_MODE_TEST_LIMIT) {
-        // 如果不合法次数超过阈值，说明接入了ADC编码器，则切换到ADC模式
-        rollerMode          = ROLLER_MODE_ADC;
-        rollerModeTestCount = 0;
-        // 关闭SPI和对应DMA通道
-        SPI_Cmd(SPI2, DISABLE);
-        DMA_Cmd(DMA1_Channel5, DISABLE);
-        DMA_Cmd(DMA1_Channel4, DISABLE);
-        Roller_ADC_Init();
-      }
-      break;
-    }
+    case ROLLER_MODE_TEST:
     case ROLLER_MODE_SPI: {
-      if ((!DMA_GetFlagStatus(DMA1_FLAG_TC5)) && (!DMA_GetFlagStatus(DMA1_FLAG_TC4))) {
-        break;
+      // 仅完整收发的新帧可参与识别。探测期间无响应也要能回退到 ADC。
+      uint8_t ready = DMA_GetFlagStatus(DMA1_FLAG_TC4) && DMA_GetFlagStatus(DMA1_FLAG_TC5);
+      uint8_t valid = ready && EncoderData.crc == calcCRC8(&EncoderData.angle_h, 3, tableCRC);
+      if (rollerMode == ROLLER_MODE_TEST) {
+        if (valid) {
+          if (--rollerModeTestCount == 0) rollerMode = ROLLER_MODE_SPI;
+        } else if (++rollerModeTestCount > 2 * ROLLER_MODE_TEST_LIMIT) {
+          rollerMode = ROLLER_MODE_ADC;
+          SPI_Cmd(SPI2, DISABLE);
+          DMA_Cmd(DMA1_Channel5, DISABLE);
+          DMA_Cmd(DMA1_Channel4, DISABLE);
+          Roller_ADC_Init();
+          break;
+        }
       }
+      if (!ready) break;
 
       DMA_ClearFlag(DMA1_FLAG_TC5); // 清除传输完成标志
       DMA_ClearFlag(DMA1_FLAG_TC4); // 清除传输完成标志
 
       SPI_Cmd(SPI2, DISABLE);
 
-      if (EncoderData.crc == calcCRC8((uint8_t *)&(EncoderData.angle_h), 3, tableCRC)) {
+      if (valid && rollerMode == ROLLER_MODE_SPI) {
         EncoderValue = ((uint16_t)EncoderData.angle_h << 8 | (uint16_t)EncoderData.angle_l);
       }
 

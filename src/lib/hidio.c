@@ -101,20 +101,24 @@ uint8_t HIDIO_KBD_Upload()
 {
   uint8_t result;
 
-  if (kbdUploadState == 0) {
+  if (kbdUploadPending && (kbdUploadState == 0 || !spMseChanged)) {
     memset(HID_Buffer_IN, 0, 64);
     memcpy(HID_Buffer_IN, HID_KeyBoard_Buffer_IN, 18);
     result = USBD_ENDPx_DataUp(OUT_EP, HID_Buffer_IN, 18);
     if (result == USB_SUCCESS) {
-      kbdUploadState = 1;
+      kbdUploadPending = 0;
+      kbdUploadState = spMseChanged;
     }
-  } else {
+  } else if (spMseChanged) {
     memset(HID_Buffer_IN, 0, 64);
     memcpy(HID_Buffer_IN, HID_SPMouse_Buffer_IN, 5);
     result = USBD_ENDPx_DataUp(OUT_EP, HID_Buffer_IN, 5);
     if (result == USB_SUCCESS) {
+      spMseChanged = 0;
       kbdUploadState = 0;
     }
+  } else {
+    return USB_SUCCESS;
   }
   return result;
 }
@@ -133,24 +137,8 @@ void HIDIO_Upload()
       usbResult = SP_INPUT_OnDataUpdate_Handler();
       break;
     case 3:
-      if (kbdUploadPending) {
-        usbResult = HIDIO_KBD_Upload();
-        if (usbResult == USB_SUCCESS && kbdUploadState == 0) {
-          kbdUploadPending = 0;
-          spMseChanged     = 0;
-        }
-        break;
-      }
-      kbdUploadState = 0;
-      usbResult      = HIDIO_KBD_Upload();
-      if (usbResult == USB_SUCCESS) {
-        if (spMseChanged) {
-          kbdUploadPending = 1;
-          usbResult        = 0xFE;
-        } else {
-          kbdUploadState = 0;
-        }
-      }
+      usbResult = HIDIO_KBD_Upload();
+      if (kbdUploadPending || spMseChanged) usbResult = USB_ERROR;
       break;
     default:
       break;
@@ -215,12 +203,12 @@ void HIDIO_KBD_FreshData()
 
   if (spMseData->x != prevSpMseX) {
     spMseChanged = 1;
-  } else {
-    spMseChanged = 0;
   }
   prevSpMseX = spMseData->x;
 
   // Buttons
+  kbdUploadPending = 1;
+  if (changedKeyStatus) kbdUploadState = 0;
   memset(kbdData, 0x00, sizeof(KbdData));
   kbdData->reportID = 0x31;
 

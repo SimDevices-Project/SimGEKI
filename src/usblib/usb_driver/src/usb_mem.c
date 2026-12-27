@@ -25,20 +25,14 @@
  */
 void UserToPMABufferCopy(uint8_t *pbUsrBuf, uint16_t wPMABufAddr, uint16_t wNBytes)
 {
-  uint32_t n = (wNBytes + 1) >> 1;   
-  uint32_t i, temp1, temp2;
-  uint16_t *pdwVal;
-  pdwVal = (uint16_t *)(wPMABufAddr * 2 + PMAAddr);
-	
-  for (i = n; i != 0; i--)
+  volatile uint16_t *pdwVal = (volatile uint16_t *)(wPMABufAddr * 2 + PMAAddr);
+  for (uint16_t i = wNBytes >> 1; i != 0; i--)
   {
-    temp1 = (uint16_t) * pbUsrBuf;
-    pbUsrBuf++;
-    temp2 = temp1 | (uint16_t) * pbUsrBuf << 8;
-    *pdwVal++ = temp2;
-    pdwVal++;
-    pbUsrBuf++;
+    *pdwVal = pbUsrBuf[0] | ((uint16_t)pbUsrBuf[1] << 8);
+    pdwVal += 2;
+    pbUsrBuf += 2;
   }
+  if (wNBytes & 1) *pdwVal = *pbUsrBuf;
 }
 
 /*******************************************************************************
@@ -54,17 +48,14 @@ void UserToPMABufferCopy(uint8_t *pbUsrBuf, uint16_t wPMABufAddr, uint16_t wNByt
  */
 void PMAToUserBufferCopy(uint8_t *pbUsrBuf, uint16_t wPMABufAddr, uint16_t wNBytes)
 {
-  uint32_t n = (wNBytes + 1) >> 1;
-  uint32_t i;
-  uint32_t *pdwVal;
-	
-  pdwVal = (uint32_t *)(wPMABufAddr * 2 + PMAAddr);
-	
-  for (i = n; i != 0; i--)
+  volatile uint32_t *pdwVal = (volatile uint32_t *)(wPMABufAddr * 2 + PMAAddr);
+  for (uint16_t i = wNBytes >> 1; i != 0; i--)
   {
-    *(uint16_t*)pbUsrBuf++ = *pdwVal++;
-    pbUsrBuf++;
-  } 
+    uint16_t value = *pdwVal++;
+    *pbUsrBuf++ = (uint8_t)value;
+    *pbUsrBuf++ = (uint8_t)(value >> 8);
+  }
+  if (wNBytes & 1) *pbUsrBuf = (uint8_t)*pdwVal;
 }
 
 

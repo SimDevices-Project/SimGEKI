@@ -22,6 +22,8 @@ uint8_t LineCoding[LINECODING_SIZE] = {0x00, 0xC2, 0x01, 0x00, 0x00, 0x00, 0x08}
 
 #define CDC_PUTCHARBUF_LEN 128
 #define CDC_PENDINGBUF_LEN 32
+// Board info is the largest LED reply. Only the sync byte is never escaped.
+#define LED_MAX_REPLY_SIZE (1 + 2 * (3 + 3 + 16 + 1))
 
 uint8_t ledIO_PutCharBuf[CDC_PUTCHARBUF_LEN];
 // Holds one fully escaped four-block FeliCa read response (at most 169 bytes).
@@ -128,7 +130,8 @@ void CDC_IO_PutChar(CDC_Struct *IO, uint8_t tdata)
     return;
   }
 
-  // Add new data to LED IO PutCharBuf
+  // Never wait for a host read in the cooperative scheduler.
+  if (IO->Tx_Full) return;
   IO->PutCharBuff[IO->PutCharBuff_Last++] = tdata;
   if (IO->PutCharBuff_Last >= IO->PutCharBuff_Len) {
     // Rotate the tail to the beginning of the buffer
@@ -138,9 +141,6 @@ void CDC_IO_PutChar(CDC_Struct *IO, uint8_t tdata)
   if (IO->PutCharBuff_Last == IO->PutCharBuff_First) {
     // Buffer is full
     IO->Tx_Full = 1;
-
-    while (IO->Tx_Full) // Wait until the buffer has vacancy
-    { CDC_IO_USB_Poll(IO); }
   }
 }
 
@@ -508,7 +508,7 @@ void CDC_LED_IO_UART_Poll()
 
   while (cdc_led_io.Rx_Pending) {
     cur_byte = cdc_led_io.Rx_PendingBuf[cdc_led_io.Rx_CurPos];
-    if (cur_byte == 0xE0 && prev_byte != 0xD0) {
+    if (cur_byte == 0xE0) {
       checksum                 = 0x20;
       cdc_led_io.Req_PacketPos = 0;
       packect->length          = 0xFF;
@@ -519,16 +519,19 @@ void CDC_LED_IO_UART_Poll()
       cdc_led_io.Rx_Pending--;
       cdc_led_io.Rx_CurPos++;
       if (cdc_led_io.Rx_Pending == 0) {
-        prev_byte = 0;
         SetEPRxValid(CDC_LED_IO_EP);
       }
       continue;
     }
 
-    cdc_led_io.Req_PacketBuf[cdc_led_io.Req_PacketPos] = cur_byte;
-    cdc_led_io.Req_PacketPos++;
-    if (cdc_led_io.Req_PacketPos > 5 && cdc_led_io.Req_PacketPos - 5 == packect->length) {
+    if (cdc_led_io.Req_PacketPos > 4 && cdc_led_io.Req_PacketPos - 4 == packect->length) {
       if (checksum == cur_byte) {
+        if (packect->request.command != CMD_EXT_BOARD_SET_LED_RGB_DIRECT) {
+          // Keep the checksum pending until a complete reply fits.
+          int space = cdc_led_io.PutCharBuff_First - cdc_led_io.PutCharBuff_Last;
+          if (space <= 0) space += cdc_led_io.PutCharBuff_Len;
+          if (cdc_led_io.Tx_Full || space < LED_MAX_REPLY_SIZE) return;
+        }
         CDC_LED_IO_Handler();
       } else {
         // checksum error
@@ -545,6 +548,7 @@ void CDC_LED_IO_UART_Poll()
       continue;
     }
 
+    cdc_led_io.Req_PacketBuf[cdc_led_io.Req_PacketPos++] = cur_byte;
     checksum += cur_byte;
 
     cdc_led_io.Rx_Pending--;
