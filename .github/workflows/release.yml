@@ -147,10 +147,11 @@ jobs:
           
           $indexContent | Out-File -FilePath "./standard/README.md" -Encoding UTF8
           
-          # Clean up ALL files except firmware files and READMEs
+          # Keep the manifest so publishing stable preserves the nightly metadata.
           Write-Host "Cleaning up all non-firmware files from gh-pages..."
           Get-ChildItem -Path "." -Recurse | Where-Object { 
             -not $_.PSIsContainer -and
+            $_.FullName -ne (Join-Path $PWD 'latest.json') -and
             $_.Name -notmatch "\.(bin|hex|md)$"
           } | Remove-Item -Force -ErrorAction SilentlyContinue
           
@@ -164,40 +165,25 @@ jobs:
       
       - name: Generate latest.json manifest
         run: |
-          $nightlyData = $null
-          try {
-            $nightlyPub = gh api repos/$env:GITHUB_REPOSITORY/releases/tags/nightly --jq '.published_at' 2>$null
-            if ($nightlyPub) {
-              $nightlyData = [ordered]@{
-                build_time = $nightlyPub
-                commit = $null
-              }
-              try {
-                $nightlyBody = gh api repos/$env:GITHUB_REPOSITORY/releases/tags/nightly --jq '.body' 2>$null
-                if ($nightlyBody -match 'Source Commit:.*?`([0-9a-f]{40})`') {
-                  $nightlyData.commit = $matches[1]
-                }
-              } catch {}
-            }
-          } catch {
-            Write-Host "No nightly release found, nightly will be null"
+          # The nightly job owns nightly, including its original source SHA.
+          $manifest = @{}
+          if (Test-Path -LiteralPath './latest.json') {
+            $manifest = Get-Content -Raw -LiteralPath './latest.json' |
+              ConvertFrom-Json -AsHashtable -DateKind String -ErrorAction Stop
           }
-          
-          $manifest = [ordered]@{
-            stable = [ordered]@{
-              tag_name = "${{ github.ref_name }}"
-              published_at = "${{ github.event.release.published_at }}"
-            }
-            nightly = $nightlyData
+          if (-not $manifest.Contains('nightly')) {
+            $manifest.nightly = $null
           }
-          
-          $manifest | ConvertTo-Json -Depth 3 | Out-File -FilePath "./latest.json" -Encoding UTF8
+          $manifest.stable = [ordered]@{
+            tag_name = "${{ github.ref_name }}"
+            published_at = "${{ github.event.release.published_at }}"
+          }
+
+          $manifest | ConvertTo-Json -Depth 10 | Out-File -FilePath "./latest.json" -Encoding UTF8
           Write-Host "Generated latest.json:"
           Get-Content "./latest.json"
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      
+
       - name: Commit and push to gh-pages
         run: |
           git add standard/ latest.json
