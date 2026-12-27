@@ -1,10 +1,10 @@
 {
   "stable": {
-    "published_at": "2026-09-08T10:28:33Z",
-    "tag_name": "v1.20260807"
+    "tag_name": "v1.20261207",
+    "published_at": "2026-12-27T14:29:41Z"
   },
   "nightly": {
     "build_time": "2026-12-07T13:45:16Z",
-    "commit": "e2e99b71bee8e425bef6a874fc1d075183947134"
+    "commit": null
   }
 }

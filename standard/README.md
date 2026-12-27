@@ -1,7 +1,7 @@
 # SimGEKI Standard Release Firmware Files
 
-Last updated: 2026-09-08 10:29:49 UTC
-Release tag: v1.20260807
+Last updated: 2026-12-27 14:30:47 UTC
+Release tag: v1.20261207
 
 ## Available Files:
 
