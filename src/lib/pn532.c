@@ -20,6 +20,8 @@ typedef struct {
   uint8_t failure_timer_id;
   uint8_t initializing;
   uint8_t init_got_response;
+  uint8_t prefer_mifare;
+  uint8_t poll_fallback;
   uint8_t inlisted_tag;
   uint8_t felica_idm[8];
   uint8_t felica_pmm[8];
@@ -44,6 +46,7 @@ static PN532_State pn532_state = {
 #endif
 
 static void PN532_Failed(void);
+static void PN532_SendErrorResponse(RES_STATUS error_status);
 static void PN532_CheckInitPassthrough(void);
 
 static AIME_Request *PN532_GetRequest(void)
@@ -64,12 +67,18 @@ static void PN532_ClearFailureTimer(void)
   }
 }
 
-static void PN532_BeginCommand(enum PN532_cmd cmd, uint16_t timeout)
+static uint8_t PN532_BeginCommand(enum PN532_cmd cmd, uint16_t timeout)
 {
   PN532_ClearFailureTimer();
   pn532_state.option_status    = PN532_WAITING_FOR_ACK;
   pn532_state.command_status   = cmd;
   pn532_state.failure_timer_id = setTimeout(PN532_Failed, timeout);
+  if (pn532_state.failure_timer_id != 0xFF) return 1;
+
+  // Never leave a CDC request waiting on UART without a timeout.
+  pn532_state.option_status = PN532_STANDBY;
+  if (!pn532_state.initializing) PN532_SendErrorResponse(STATUS_INTERNAL_ERROR);
+  return 0;
 }
 
 static void PN532_ImmediateFailure(enum PN532_cmd cmd)
@@ -78,6 +87,7 @@ static void PN532_ImmediateFailure(enum PN532_cmd cmd)
   pn532_state.option_status    = PN532_ERROR;
   pn532_state.command_status   = cmd;
   pn532_state.failure_timer_id = setTimeout(PN532_Failed, 0);
+  if (pn532_state.failure_timer_id == 0xFF) PN532_Failed();
 }
 
 static void PN532_MarkSuccess(void)
@@ -135,17 +145,35 @@ static void PN532_SendErrorResponse(RES_STATUS error_status)
   CDC_CARD_IO_SendDataReady();
 }
 
-void PN532_Polling()
+static void PN532_StartProbe(uint8_t mifare)
 {
-  static uint8_t bet = 0; // Between, Mode ISO14443A or FeliCa
-  FelicaInject_Reset();
-  if (bet) {
+  if (mifare) {
     PN532_readPassiveTargetID(PN532_MIFARE_ISO14443A, PN532_TIMEOUT_VAL);
-    bet = 0;
   } else {
     PN532_felica_Polling(0xFFFF, 0x01, PN532_TIMEOUT_VAL);
-    bet = 1;
   }
+}
+
+void PN532_Polling(void)
+{
+  FelicaInject_Reset();
+  pn532_state.inlisted_tag = 0;
+  pn532_state.poll_fallback = 1;
+  PN532_StartProbe(pn532_state.prefer_mifare);
+}
+
+// A valid NbTg=0 only rules out the technology just probed. Keep the
+// original 0x42 pending until the other technology has also been checked.
+static void PN532_NoTarget(void)
+{
+  if (pn532_state.poll_fallback) {
+    pn532_state.poll_fallback = 0;
+    PN532_StartProbe(!pn532_state.prefer_mifare);
+    return;
+  }
+  res_init(1);
+  PN532_GetResponse()->count = 0;
+  CDC_CARD_IO_SendDataReady();
 }
 
 /**************************************************************************/
@@ -169,10 +197,14 @@ static void PN532_Failed(void)
     case PN532_SAMCONFIG:
     case PN532_GET_VERSION:
     case PN532_SET_PASSIVE_ACTIVATION_RETRIES:
+      // Startup probes have no CDC owner.
+      break;
     case PN532_SET_RFFIELD:
-      // Startup probes have no CDC owner. The RF command already replied.
+      PN532_SendErrorResponse(STATUS_CARD_ERROR);
       break;
     case PN532_READ_PASSIVE_TARGET_ID:
+    case PN532_FELICA_POLLING:
+      pn532_state.poll_fallback = 0;
       res_init(1);
       res->count = 0;
       CDC_CARD_IO_SendDataReady();
@@ -185,11 +217,6 @@ static void PN532_Failed(void)
     case PN532_MIFARE_READ_BLOCK:
       res_init(0);
       res->status = STATUS_CARD_ERROR;
-      CDC_CARD_IO_SendDataReady();
-      break;
-    case PN532_FELICA_POLLING:
-      res_init(1);
-      res->count = 0;
       CDC_CARD_IO_SendDataReady();
       break;
     case PN532_FELICA_READ:
@@ -341,17 +368,19 @@ void PN532_Check()
         }
         break;
       case PN532_SET_RFFIELD:
-        if (readResponse(buffer, size, PN532_COMMAND_RFCONFIGURATION) >= 0) {
+        if (readResponse(buffer, size, PN532_COMMAND_RFCONFIGURATION) == 0) {
           PN532_MarkSuccess();
+          res_init(0);
+          CDC_CARD_IO_SendDataReady();
+        } else {
+          PN532_SendErrorResponse(STATUS_CARD_ERROR);
         }
         break;
       case PN532_READ_PASSIVE_TARGET_ID:
         if (readResponse(buffer, size, PN532_COMMAND_INLISTPASSIVETARGET) >= 1) {
           PN532_MarkSuccess();
           if (buffer[7] == 0) {
-            res_init(1);
-            res->count = 0;
-            CDC_CARD_IO_SendDataReady();
+            PN532_NoTarget();
             break;
           }
           if (buffer[3] < 6) {
@@ -369,6 +398,8 @@ void PN532_Check()
           }
           res->count = 1;
           res->type  = 0x10;
+          pn532_state.prefer_mifare = 1;
+          pn532_state.poll_fallback = 0;
           CDC_CARD_IO_SendDataReady();
         } else {
           // 协议帧无效(干扰数据导致)，发送错误响应并清理状态
@@ -410,9 +441,7 @@ void PN532_Check()
         if (readResponse(buffer, size, PN532_COMMAND_INLISTPASSIVETARGET) >= 1) {
           if (buffer[7] == 0) {
             PN532_MarkSuccess();
-            res_init(1);
-            res->count = 0;
-            CDC_CARD_IO_SendDataReady();
+            PN532_NoTarget();
             break;
           }
           if (buffer[7] != 1 || buffer[3] < 3) {
@@ -420,7 +449,6 @@ void PN532_Check()
             PN532_SendErrorResponse(STATUS_CARD_ERROR);
             break;
           }
-          pn532_state.inlisted_tag = buffer[7 + 1];
           uint8_t responseLength   = buffer[7 + 2];
           if ((responseLength != 18 && responseLength != 20) || buffer[3] < 2 + responseLength) {
             // 响应长度异常，发送错误响应并清理状态
@@ -428,6 +456,9 @@ void PN532_Check()
             break;
           }
           PN532_MarkSuccess();
+          pn532_state.prefer_mifare = 0;
+          pn532_state.poll_fallback = 0;
+          pn532_state.inlisted_tag = buffer[7 + 1];
           for (uint8_t i = 0; i < 8; ++i) {
             res->IDm[i] = buffer[7 + 4 + i];
             res->PMm[i] = buffer[7 + 12 + i];
@@ -527,18 +558,25 @@ void PN532_felica_through()
   AIME_Request *req  = PN532_GetRequest();
   AIME_Response *res = PN532_GetResponse();
 
-  memcpy(req->encap_IDm, pn532_state.felica_idm, 8);
-  // memcpy(res->poll_PMm,pn532_state.felica_pmm,8);
+  memcpy(res->encap_IDm, pn532_state.felica_idm, sizeof(res->encap_IDm));
 
   uint8_t code    = req->encap_code;
   res->encap_code = code + 1;
   switch (code) {
     case FelicaPolling:
-      res_init(0x14);
-      res->poll_system_code[0] = pn532_state.felica_system_code[0];
-      res->poll_system_code[1] = pn532_state.felica_system_code[1];
-      // res->poll_system_code[0] = 0x88;
-      // res->poll_system_code[1] = 0xb4;
+      if (req->encap_len != 6) {
+        PN532_SendErrorResponse(STATUS_INVALID_DATA);
+        return;
+      }
+      if (!pn532_state.inlisted_tag) {
+        PN532_SendErrorResponse(STATUS_CARD_ERROR);
+        return;
+      }
+      memcpy(res->poll_PMm, pn532_state.felica_pmm, sizeof(res->poll_PMm));
+      res_init(req->poll_requestCode == 0 ? 0x12 : 0x14);
+      if (req->poll_requestCode != 0) {
+        memcpy(res->poll_system_code, pn532_state.felica_system_code, sizeof(res->poll_system_code));
+      }
       break;
     case Felica_reqSysCode:
       res_init(0x0D);
@@ -627,6 +665,9 @@ void PN532_felica_through()
 /**************************************************************************/
 void PN532_Init()
 {
+  pn532_state.prefer_mifare = 0;
+  pn532_state.poll_fallback = 0;
+  pn532_state.inlisted_tag = 0;
   pn532_state.initializing = 1;
   pn532_state.failure_timer_id = 0xFF;
   pn532_state.init_got_response = 0;
@@ -653,7 +694,7 @@ void PN532_getFirmwareVersion(void)
   uint8_t packet_buffer[64];
   packet_buffer[0] = (PN532_COMMAND_GETFIRMWAREVERSION);
 
-  PN532_BeginCommand(PN532_GET_VERSION, PN532_TIMEOUT_VAL);
+  if (!PN532_BeginCommand(PN532_GET_VERSION, PN532_TIMEOUT_VAL)) return;
 
   INTR(writeCommand)(packet_buffer, 1, 0, 0);
 }
@@ -671,7 +712,7 @@ void PN532_SAMConfig()
   packet_buffer[2] = (0x00); // timeout 50ms * 20 = 1 second
   packet_buffer[3] = (0x00); //  use IRQ pin
 
-  PN532_BeginCommand(PN532_SAMCONFIG, 5000);
+  if (!PN532_BeginCommand(PN532_SAMCONFIG, 5000)) return;
 
   INTR(writeCommand)(packet_buffer, 4, 0, 0);
 }
@@ -688,16 +729,14 @@ void PN532_SAMConfig()
 /**************************************************************************/
 void PN532_setPassiveActivationRetries()
 {
-  uint8_t maxRetries = 0x10;
-
   uint8_t packet_buffer[64];
   packet_buffer[0] = (PN532_COMMAND_RFCONFIGURATION);
   packet_buffer[1] = (5);    // Config item 5 (MaxRetries)
   packet_buffer[2] = (0xFF); // MxRtyATR (default = 0xFF)
   packet_buffer[3] = (0x01); // MxRtyPSL (default = 0x01)
-  packet_buffer[4] = (maxRetries);
+  packet_buffer[4] = 0x00;   // One activation attempt per technology per 0x42 (UM0701-02 §7.3.1).
 
-  PN532_BeginCommand(PN532_SET_PASSIVE_ACTIVATION_RETRIES, PN532_TIMEOUT_VAL);
+  if (!PN532_BeginCommand(PN532_SET_PASSIVE_ACTIVATION_RETRIES, PN532_TIMEOUT_VAL)) return;
 
   INTR(writeCommand)(packet_buffer, 5, 0, 0);
 }
@@ -721,12 +760,14 @@ void PN532_setPassiveActivationRetries()
 
 void PN532_setRFField(uint8_t autoRFCA, uint8_t rFOnOff)
 {
+  pn532_state.inlisted_tag = 0;
+  FelicaInject_Reset();
   uint8_t packet_buffer[64];
   packet_buffer[0] = (PN532_COMMAND_RFCONFIGURATION);
   packet_buffer[1] = (1);
   packet_buffer[2] = (0x00 | autoRFCA | rFOnOff);
 
-  PN532_BeginCommand(PN532_SET_RFFIELD, PN532_TIMEOUT_VAL);
+  if (!PN532_BeginCommand(PN532_SET_RFFIELD, PN532_TIMEOUT_VAL)) return;
 
   INTR(writeCommand)(packet_buffer, 3, 0, 0);
 }
@@ -755,7 +796,7 @@ void PN532_readPassiveTargetID(uint8_t cardbaudrate, uint16_t timeout)
   packet_buffer[1] = (1); // max 1 cards at once (we can set this to 2 later)
   packet_buffer[2] = (cardbaudrate);
 
-  PN532_BeginCommand(PN532_READ_PASSIVE_TARGET_ID, timeout);
+  if (!PN532_BeginCommand(PN532_READ_PASSIVE_TARGET_ID, timeout)) return;
 
   INTR(writeCommand)(packet_buffer, 3, 0, 0);
 }
@@ -793,7 +834,7 @@ void PN532_mifareclassic_AuthenticateBlock(uint8_t *uid, uint8_t uidLen, uint32_
   memcpy(packet_buffer + 4, keyData, 6);
   memcpy(packet_buffer + 10, uid, uidLen);
 
-  PN532_BeginCommand(PN532_MIFARE_AUTHENTICATE_BLOCK, PN532_TIMEOUT_VAL);
+  if (!PN532_BeginCommand(PN532_MIFARE_AUTHENTICATE_BLOCK, PN532_TIMEOUT_VAL)) return;
 
   INTR(writeCommand)(packet_buffer, 10 + uidLen, 0, 0);
 }
@@ -820,7 +861,7 @@ void PN532_mifareclassic_ReadDataBlock(uint8_t blockNumber, uint8_t *data)
   packet_buffer[2] = (MIFARE_CMD_READ); /* Mifare Read command = 0x30 */
   packet_buffer[3] = (blockNumber);     /* Block Number (0..63 for 1K, 0..255 for 4K) */
 
-  PN532_BeginCommand(PN532_MIFARE_READ_BLOCK, PN532_TIMEOUT_VAL);
+  if (!PN532_BeginCommand(PN532_MIFARE_READ_BLOCK, PN532_TIMEOUT_VAL)) return;
 
   INTR(writeCommand)(packet_buffer, 4, 0, 0);
 }
@@ -856,7 +897,7 @@ void PN532_felica_Polling(uint16_t systemCode, uint8_t _requestCode, uint16_t ti
   packet_buffer[6] = (_requestCode);
   packet_buffer[7] = (0);
 
-  PN532_BeginCommand(PN532_FELICA_POLLING, timeout);
+  if (!PN532_BeginCommand(PN532_FELICA_POLLING, timeout)) return;
 
   INTR(writeCommand)(packet_buffer, 8, 0, 0);
 }
@@ -924,7 +965,7 @@ void PN532_felica_ReadWithoutEncryption(uint8_t numService, const uint16_t *serv
     cmd[j++] = blockList[i] & 0xff;
   }
 
-  PN532_BeginCommand(PN532_FELICA_READ, PN532_TIMEOUT_VAL);
+  if (!PN532_BeginCommand(PN532_FELICA_READ, PN532_TIMEOUT_VAL)) return;
   PN532_felica_SendCommand(cmd, cmdLen);
 }
 
@@ -975,6 +1016,6 @@ void PN532_felica_WriteWithoutEncryption(uint8_t numService, const uint16_t *ser
     }
   }
 
-  PN532_BeginCommand(PN532_FELICA_WRITE, PN532_TIMEOUT_VAL);
+  if (!PN532_BeginCommand(PN532_FELICA_WRITE, PN532_TIMEOUT_VAL)) return;
   PN532_felica_SendCommand(cmd, cmdLen);
 }

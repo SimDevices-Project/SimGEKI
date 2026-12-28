@@ -48,9 +48,11 @@ extern uint8_t key_B[6];
 
 static uint8_t cardIO_SendDataReady_Flag;
 static uint8_t cardIO_RequestPending;
+static uint8_t cardIO_NormalMode;
 
 xdata void CDC_Init()
 {
+  cardIO_NormalMode = 0;
   cdc_led_io.PutCharBuff       = ledIO_PutCharBuf;
   cdc_led_io.PutCharBuff_Last  = 0;
   cdc_led_io.PutCharBuff_First = 0;
@@ -287,6 +289,9 @@ const uint8_t CARD_READER_VERSION_LOWRATE[24] = "TN32MSEC003S H/W Ver3.0";
 const uint8_t CARD_READER_EXTRA_INFO_HIRATE[13]  = "000-00000\xFF\x11\x40";
 const uint8_t CARD_READER_EXTRA_INFO_LOWRATE[10] = "15084\xFF\x10\x00\x12";
 
+// F1 before the first 0x62, as returned by the 837-15396.
+static const uint8_t cardReaderStartupInfo[] = "15396-  \n06724\xFF\x90\x01\x00";
+
 // 通知 Card IO 数据已准备好
 void CDC_CARD_IO_SendDataReady()
 {
@@ -341,7 +346,7 @@ static uint8_t CDC_CardPayloadValid(const AIME_Request *req)
 }
 
 // Card IO 处理函数
-void CDC_CARD_IO_Handler()
+void CDC_CARD_IO_Handler(uint8_t checksum_ok)
 {
   static uint8_t mifare_key_A[6];
   static uint8_t mifare_key_B[6];
@@ -356,6 +361,11 @@ void CDC_CARD_IO_Handler()
   res->frame_len   = 6;
   res->status      = STATUS_OK;
   res->payload_len = 0;
+  if (!checksum_ok) {
+    res->status = STATUS_SUM_ERROR;
+    CDC_CARD_IO_SendDataReady();
+    return;
+  }
   if (!CDC_CardPayloadValid(req)) {
     res->status = STATUS_INVALID_DATA;
     CDC_CARD_IO_SendDataReady();
@@ -368,6 +378,7 @@ void CDC_CARD_IO_Handler()
      */
     // 初始化
     case CMD_TO_NORMAL_MODE:
+      cardIO_NormalMode = 1;
       res->status = STATUS_OK;
       LED_RGB_SetPort(LED_RGB_PORT_UART, 0xFF, 0xFF, 0xFF);
       CDC_CARD_IO_SendDataReady();
@@ -411,6 +422,24 @@ void CDC_CARD_IO_Handler()
 #endif
       CDC_CARD_IO_SendDataReady();
       break;
+    case CMD_EXT_BOARD_STATUS:
+      if (cardIO_NormalMode) {
+        res->payload_len = sizeof(CARD_READER_VERSION_HIRATE) - 1;
+        memcpy(res->version, CARD_READER_VERSION_HIRATE, res->payload_len);
+      } else {
+        res->payload_len = sizeof(cardReaderStartupInfo) - 1;
+        memcpy(res->version, cardReaderStartupInfo, res->payload_len);
+      }
+      CDC_CARD_IO_SendDataReady();
+      break;
+    case CMD_EXT_FIRM_SUM:
+      if (cardIO_NormalMode) {
+        res->info_payload[0] = 0x00;
+        res->info_payload[1] = 0x01;
+        res->payload_len = 2;
+      }
+      CDC_CARD_IO_SendDataReady();
+      break;
     // 设置Mifrare卡密钥B
     case CMD_MIFARE_KEY_SET_B:
       memcpy(mifare_key_B, req->key, 6);
@@ -434,15 +463,10 @@ void CDC_CARD_IO_Handler()
     case CMD_EXT_TO_NORMAL_MODE:
       CDC_CARD_IO_SendDataReady();
       break;
-    // 开始拉取卡片
+    // Keep this request pending until PN532 confirms the RF field change.
     case CMD_START_POLLING:
-      PN532_setRFField(0, 1);
-      CDC_CARD_IO_SendDataReady();
-      break;
-    // 停止拉取卡片
     case CMD_STOP_POLLING:
-      PN532_setRFField(0, 0);
-      CDC_CARD_IO_SendDataReady();
+      PN532_setRFField(0, req->cmd == CMD_START_POLLING);
       break;
     // 发送16进制数据
     case CMD_SEND_HEX_DATA:
@@ -615,9 +639,9 @@ void CDC_CARD_IO_UART_Poll()
     }
     if (pos && pos == req->frame_len) {
       cardInFrame = 0;
-      if (cardChecksum == byte && req->payload_len == pos - 5) {
+      if (req->payload_len == pos - 5) {
         cardIO_RequestPending = 1;
-        CDC_CARD_IO_Handler();
+        CDC_CARD_IO_Handler(cardChecksum == byte);
       }
       continue;
     }
