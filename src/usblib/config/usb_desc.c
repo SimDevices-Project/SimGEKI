@@ -143,8 +143,8 @@ xdata_rodata const uint8_t USBD_ConfigDescriptor[USBD_SIZE_CONFIG_DESC] = {
     0x05, // bFuncitonLength
     0x24, // bDescriptorType (CS_INTERFACE)
     0x06, // bDescriptorSubType (Union Functional Descriptor)
-    0x00, // bMasterInterface
-    0x01, // bSlaveInterface0
+    0x02, // bMasterInterface
+    0x03, // bSlaveInterface0
 
     /* Interrupt upload endpoint descriptor */
     0x07,       // bLength

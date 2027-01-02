@@ -22,6 +22,7 @@ uint8_t LineCoding[LINECODING_SIZE] = {0x00, 0xC2, 0x01, 0x00, 0x00, 0x00, 0x08}
 
 #define CDC_PUTCHARBUF_LEN 128
 #define CDC_PENDINGBUF_LEN 32
+#define CARD_SESSION_IDLE_MS 1000
 // Board info is the largest LED reply. Only the sync byte is never escaped.
 #define LED_MAX_REPLY_SIZE (1 + 2 * (3 + 3 + 16 + 1))
 
@@ -48,10 +49,17 @@ extern uint8_t key_B[6];
 
 static uint8_t cardIO_SendDataReady_Flag;
 static uint8_t cardIO_RequestPending;
+static uint8_t cardIO_Scanning;
+// STOP ends discovery, but the host may still address the card found by DETECT.
+static uint8_t cardIO_Selected;
+static uint16_t cardIO_IdleMs;
 static uint8_t cardIO_NormalMode;
 
 xdata void CDC_Init()
 {
+  cardIO_Scanning = 0;
+  cardIO_Selected = 0;
+  cardIO_IdleMs = 0;
   cardIO_NormalMode = 0;
   cdc_led_io.PutCharBuff       = ledIO_PutCharBuf;
   cdc_led_io.PutCharBuff_Last  = 0;
@@ -292,6 +300,29 @@ const uint8_t CARD_READER_EXTRA_INFO_LOWRATE[10] = "15084\xFF\x10\x00\x12";
 // F1 before the first 0x62, as returned by the 837-15396.
 static const uint8_t cardReaderStartupInfo[] = "15396-  \n06724\xFF\x90\x01\x00";
 
+static void CDC_CARD_IO_TrackSession(const AIME_Response *res)
+{
+  if (res->status != STATUS_OK) return;
+  switch (res->cmd) {
+    case CMD_START_POLLING:
+      cardIO_Scanning = 1;
+      break;
+    case CMD_CARD_DETECT:
+      cardIO_Selected = res->count != 0;
+      break;
+    case CMD_STOP_POLLING:
+    case CMD_CARD_SELECT:
+    case CMD_MIFARE_AUTHORIZE_A:
+    case CMD_MIFARE_AUTHORIZE_B:
+    case CMD_MIFARE_READ:
+    case CMD_FELICA_THROUGH:
+      break;
+    default:
+      return; // LED traffic and status queries must not keep a card reserved.
+  }
+  cardIO_IdleMs = 0;
+}
+
 // 通知 Card IO 数据已准备好
 void CDC_CARD_IO_SendDataReady()
 {
@@ -309,6 +340,7 @@ void CDC_CARD_IO_SendData()
 
   cardIO_SendDataReady_Flag = 0;
   cardIO_RequestPending = 0;
+  CDC_CARD_IO_TrackSession(res);
 
   res->frame_len = 6 + res->payload_len;
   checksum       = 0;
@@ -326,6 +358,13 @@ void CDC_CARD_IO_SendData()
       CDC_CARD_IO_PutChar(res->buffer[i]);
     }
   }
+}
+
+static void CDC_CARD_IO_Release(void)
+{
+  cardIO_Scanning = 0;
+  cardIO_Selected = 0;
+  PN532_setRFField(0, 0);
 }
 
 static uint8_t CDC_CardPayloadValid(const AIME_Request *req)
@@ -381,7 +420,11 @@ void CDC_CARD_IO_Handler(uint8_t checksum_ok)
       cardIO_NormalMode = 1;
       res->status = STATUS_OK;
       LED_RGB_SetPort(LED_RGB_PORT_UART, 0xFF, 0xFF, 0xFF);
-      CDC_CARD_IO_SendDataReady();
+      // fall through
+    case CMD_RESET:
+    case CMD_CARD_HALT:
+      if (cardIO_Scanning || cardIO_Selected) CDC_CARD_IO_Release();
+      else CDC_CARD_IO_SendDataReady();
       break;
     // 获取固件版本信息
     case CMD_GET_FW_VERSION:
@@ -465,8 +508,13 @@ void CDC_CARD_IO_Handler(uint8_t checksum_ok)
       break;
     // Keep this request pending until PN532 confirms the RF field change.
     case CMD_START_POLLING:
+      cardIO_Scanning = cardIO_Selected = 0;
+      PN532_setRFField(0, 1);
+      break;
     case CMD_STOP_POLLING:
-      PN532_setRFField(0, req->cmd == CMD_START_POLLING);
+      cardIO_Scanning = 0;
+      if (cardIO_Selected) CDC_CARD_IO_SendDataReady();
+      else CDC_CARD_IO_Release();
       break;
     // 发送16进制数据
     case CMD_SEND_HEX_DATA:
@@ -478,6 +526,7 @@ void CDC_CARD_IO_Handler(uint8_t checksum_ok)
      */
     // 检测卡片
     case CMD_CARD_DETECT:
+      cardIO_Selected = 0;
       PN532_Polling();
       break;
     // 读取Mifare卡片
@@ -684,4 +733,13 @@ void CDC_Check()
 {
   CDC_Poll();
   CDC_States();
+
+  // No request owns the idle RF shutdown, so its completion sends no CDC reply.
+  if ((cardIO_Scanning || cardIO_Selected) && !cardIO_RequestPending &&
+      !PN532_UART_DIRECT && PN532_CanAcceptRequest()) {
+    cardIO_IdleMs += CDC_CHECK_MS;
+    if (cardIO_IdleMs >= CARD_SESSION_IDLE_MS || bDeviceState != CONFIGURED) {
+      CDC_CARD_IO_Release();
+    }
+  }
 }

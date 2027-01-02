@@ -62,7 +62,7 @@ int main(void)
 
   setInterval(LED_Refresh, 20);
   setInterval(HIDIO_Update, 1);
-  setInterval(CDC_Check, 5);
+  setInterval(CDC_Check, CDC_CHECK_MS);
   setInterval(PN532_Check, 10);
 
   while (1) {

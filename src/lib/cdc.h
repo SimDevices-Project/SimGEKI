@@ -6,6 +6,7 @@
 #define LINECODING_SIZE    7
 
 #define CDC_USB_BUFF_SIZE 32
+#define CDC_CHECK_MS      5
 
 #define CDC_LED_IO_EP  ENDP2
 #define CDC_CARD_IO_EP ENDP3

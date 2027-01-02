@@ -154,10 +154,15 @@ static void PN532_StartProbe(uint8_t mifare)
   }
 }
 
-void PN532_Polling(void)
+static void PN532_ClearTarget(void)
 {
   FelicaInject_Reset();
   pn532_state.inlisted_tag = 0;
+}
+
+void PN532_Polling(void)
+{
+  PN532_ClearTarget();
   pn532_state.poll_fallback = 1;
   PN532_StartProbe(pn532_state.prefer_mifare);
 }
@@ -558,6 +563,12 @@ void PN532_felica_through()
   AIME_Request *req  = PN532_GetRequest();
   AIME_Response *res = PN532_GetResponse();
 
+  // Cached replies and physical exchanges must refer to the same live target.
+  if (!pn532_state.inlisted_tag ||
+      memcmp(req->encap_IDm, pn532_state.felica_idm, sizeof(req->encap_IDm)) != 0) {
+    PN532_SendErrorResponse(STATUS_CARD_ERROR);
+    return;
+  }
   memcpy(res->encap_IDm, pn532_state.felica_idm, sizeof(res->encap_IDm));
 
   uint8_t code    = req->encap_code;
@@ -566,10 +577,6 @@ void PN532_felica_through()
     case FelicaPolling:
       if (req->encap_len != 6) {
         PN532_SendErrorResponse(STATUS_INVALID_DATA);
-        return;
-      }
-      if (!pn532_state.inlisted_tag) {
-        PN532_SendErrorResponse(STATUS_CARD_ERROR);
         return;
       }
       memcpy(res->poll_PMm, pn532_state.felica_pmm, sizeof(res->poll_PMm));
@@ -667,7 +674,7 @@ void PN532_Init()
 {
   pn532_state.prefer_mifare = 0;
   pn532_state.poll_fallback = 0;
-  pn532_state.inlisted_tag = 0;
+  PN532_ClearTarget();
   pn532_state.initializing = 1;
   pn532_state.failure_timer_id = 0xFF;
   pn532_state.init_got_response = 0;
@@ -760,8 +767,7 @@ void PN532_setPassiveActivationRetries()
 
 void PN532_setRFField(uint8_t autoRFCA, uint8_t rFOnOff)
 {
-  pn532_state.inlisted_tag = 0;
-  FelicaInject_Reset();
+  PN532_ClearTarget();
   uint8_t packet_buffer[64];
   packet_buffer[0] = (PN532_COMMAND_RFCONFIGURATION);
   packet_buffer[1] = (1);
